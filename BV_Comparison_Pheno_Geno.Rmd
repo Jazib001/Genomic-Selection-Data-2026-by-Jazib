@@ -1,0 +1,879 @@
+---
+title: "BV comparison"
+output: html_notebook
+---
+
+
+# BV by HSF
+```{r}
+
+library(readxl)
+library(dplyr)
+library(writexl)
+
+# ---- Set output directory (3-Output) ----
+out_dir <- "../3-Output"
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+
+# Step 1: Load progeny data
+progeny_raw <- read_xlsx("../1-Data/Progeny_RawData_Unfiltered.xlsx")
+
+# Step 2: Load parent data
+parent_raw <- read_xlsx("../1-Data/Parent_Polycross_Clean.xlsx")
+
+# ---- Clean + keep needed columns (use your real headers) ----
+progeny <- progeny_raw %>%
+  transmute(
+    Location = as.character(Location),
+    Year     = as.integer(trimws(`Year`)),   # NOTE: "Year " has trailing space
+    Family   = as.character(Family),
+    Yield    = as.numeric(Yield)
+  ) %>%
+  filter(!is.na(Location), !is.na(Year), !is.na(Family), !is.na(Yield))
+
+parent <- parent_raw %>%
+  transmute(
+    accn    = as.character(accn),
+    yield_g = as.numeric(yield_g)
+  ) %>%
+  filter(!is.na(accn), !is.na(yield_g))
+
+# ============================================================
+# A) Overall BVs (same as your current code)
+# ============================================================
+
+mean_population_yield <- mean(c(progeny$Yield, parent$yield_g), na.rm = TRUE)
+
+bv_hsf_overall <- progeny %>%
+  group_by(Family) %>%
+  summarise(
+    total_yield = sum(Yield, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = mean_population_yield,
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  ) %>%
+  rename(hsf = Family)
+
+bv_accn_overall <- parent %>%
+  group_by(accn) %>%
+  summarise(
+    total_yield = sum(yield_g, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = mean_population_yield,
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  )
+
+# ============================================================
+# B) Location × Year-wise BVs (HSF only, from progeny data)
+#    Athens: 2022-2024 | Tifton: 2022-2024 | UTK: 2023-2024
+# ============================================================
+
+# (optional) limit to those environments only
+progeny_env <- progeny %>%
+  filter(
+    (Location == "Athens" & Year %in% c(2022, 2023, 2024)) |
+      (Location == "Tifton" & Year %in% c(2022, 2023, 2024)) |
+      (Location == "UTK"    & Year %in% c(2023, 2024))
+  )
+
+# Population mean is computed within each Location×Year using progeny only
+bv_hsf_locyr <- progeny_env %>%
+  group_by(Location, Year) %>%
+  mutate(mean_pop_locyr = mean(Yield, na.rm = TRUE)) %>%
+  group_by(Location, Year, Family) %>%
+  summarise(
+    total_yield = sum(Yield, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = first(mean_pop_locyr),
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  ) %>%
+  rename(hsf = Family) %>%
+  arrange(Location, Year, desc(BV))
+
+# ============================================================
+# Save outputs
+# ============================================================
+
+out_file_all <- file.path(out_dir, "BVs_Overall_and_LocationYear.xlsx")
+write_xlsx(
+  list(
+    HSF_BVs_Overall = bv_hsf_overall,
+    Accn_BVs_Overall = bv_accn_overall,
+    HSF_BVs_LocationYear = bv_hsf_locyr
+  ),
+  out_file_all
+)
+
+# Optional: Preview
+print(mean_population_yield)
+print(head(bv_hsf_overall))
+print(head(bv_accn_overall))
+print(head(bv_hsf_locyr))
+
+
+```
+
+# BV by FID
+```{r}
+
+library(readxl)
+library(dplyr)
+library(writexl)
+library(readr)
+
+# ---- Set output directory (3-Output) ----
+out_dir <- "../3-Output"
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+
+# Step 1: Load progeny data
+progeny_raw <- read_xlsx("../1-Data/Progeny_RawData_Unfiltered.xlsx")
+
+# Step 2: Load parent data
+parent_raw <- read_xlsx("../1-Data/Parent_Polycross_Clean.xlsx")
+
+# ---- Handle duplicated FID columns (R renames to FID...7 and FID...10) ----
+fid_col <- dplyr::case_when(
+  "FID...7"  %in% names(progeny_raw) ~ "FID...7",
+  "FID...10" %in% names(progeny_raw) ~ "FID...10",
+  TRUE ~ NA_character_
+)
+if (is.na(fid_col)) {
+  stop("No FID column found. Columns are:\n", paste(names(progeny_raw), collapse = ", "))
+}
+
+# ---- Clean + keep needed columns (use your real headers) ----
+progeny <- progeny_raw %>%
+  transmute(
+    Location = as.character(Location),
+    Year     = as.integer(trimws(`Year`)),  # NOTE: header has trailing space
+    UniqueID = as.character(UniqueID),
+    FID      = as.character(.data[[fid_col]]),
+    Yield    = readr::parse_number(as.character(Yield))  # converts "Dead" -> NA
+  ) %>%
+  filter(!is.na(Location), !is.na(Year), !is.na(Yield)) %>%
+  filter(!(is.na(UniqueID) & is.na(FID)))
+
+parent <- parent_raw %>%
+  transmute(
+    accn    = as.character(accn),
+    yield_g = as.numeric(yield_g)
+  ) %>%
+  filter(!is.na(accn), !is.na(yield_g))
+
+# ============================================================
+# A) Overall BVs (UniqueID + FID + parent accn)
+# ============================================================
+
+mean_population_yield <- mean(c(progeny$Yield, parent$yield_g), na.rm = TRUE)
+
+# Overall BV by UniqueID
+bv_unique_overall <- progeny %>%
+  filter(!is.na(UniqueID)) %>%
+  group_by(UniqueID) %>%
+  summarise(
+    total_yield = sum(Yield, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = mean_population_yield,
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(BV))
+
+# Overall BV by FID
+bv_fid_overall <- progeny %>%
+  filter(!is.na(FID)) %>%
+  group_by(FID) %>%
+  summarise(
+    total_yield = sum(Yield, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = mean_population_yield,
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(BV))
+
+# Parent BV by accn (overall)
+bv_accn_overall <- parent %>%
+  group_by(accn) %>%
+  summarise(
+    total_yield = sum(yield_g, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = mean_population_yield,
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(BV))
+
+# ============================================================
+# B) Location × Year-wise BVs for the environments you listed
+#    Athens: 2022-2024 | Tifton: 2022-2024 | UTK: 2023-2024
+# ============================================================
+
+progeny_env <- progeny %>%
+  filter(
+    (Location == "Athens" & Year %in% c(2022, 2023, 2024)) |
+      (Location == "Tifton" & Year %in% c(2022, 2023, 2024)) |
+      (Location == "UTK"    & Year %in% c(2023, 2024))
+  )
+
+# Location×Year BV by UniqueID (population mean within each Location×Year)
+bv_unique_locyr <- progeny_env %>%
+  filter(!is.na(UniqueID)) %>%
+  group_by(Location, Year) %>%
+  mutate(mean_pop_locyr = mean(Yield, na.rm = TRUE)) %>%
+  group_by(Location, Year, UniqueID) %>%
+  summarise(
+    total_yield = sum(Yield, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = first(mean_pop_locyr),
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  ) %>%
+  arrange(Location, Year, desc(BV))
+
+# Location×Year BV by FID (population mean within each Location×Year)
+bv_fid_locyr <- progeny_env %>%
+  filter(!is.na(FID)) %>%
+  group_by(Location, Year) %>%
+  mutate(mean_pop_locyr = mean(Yield, na.rm = TRUE)) %>%
+  group_by(Location, Year, FID) %>%
+  summarise(
+    total_yield = sum(Yield, na.rm = TRUE),
+    count = n(),
+    mean_yield = total_yield / count,
+    mean_population_yield = first(mean_pop_locyr),
+    BV = mean_yield - mean_population_yield,
+    .groups = "drop"
+  ) %>%
+  arrange(Location, Year, desc(BV))
+
+# ---- Save each output as a separate Excel file (in 3-Output) ----
+
+write_xlsx(
+  list(mean_population_yield = data.frame(mean_population_yield = mean_population_yield)),
+  file.path(out_dir, "00_Mean_Population_Yield.xlsx")
+)
+
+write_xlsx(
+  list(UniqueID_BVs_Overall = bv_unique_overall),
+  file.path(out_dir, "01_BVs_UniqueID_Overall.xlsx")
+)
+
+write_xlsx(
+  list(FID_BVs_Overall = bv_fid_overall),
+  file.path(out_dir, "02_BVs_FID_Overall.xlsx")
+)
+
+write_xlsx(
+  list(UniqueID_BVs_LocationYear = bv_unique_locyr),
+  file.path(out_dir, "03_BVs_UniqueID_LocationYear.xlsx")
+)
+
+write_xlsx(
+  list(FID_BVs_LocationYear = bv_fid_locyr),
+  file.path(out_dir, "04_BVs_FID_LocationYear.xlsx")
+)
+
+cat("\nSaved files to:\n", normalizePath(out_dir), "\n")
+
+
+
+```
+
+```{r}
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(writexl)
+library(readr)
+
+# ---- Paths ----
+out_dir <- "../3-Output"
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+
+# ---- Load progeny raw ----
+progeny_raw <- read_xlsx("../1-Data/Progeny_RawData_Unfiltered.xlsx")
+
+# ---- Handle duplicated FID columns (R renames to FID...7 and FID...10) ----
+fid_col <- dplyr::case_when(
+  "FID...7"  %in% names(progeny_raw) ~ "FID...7",
+  "FID...10" %in% names(progeny_raw) ~ "FID...10",
+  TRUE ~ NA_character_
+)
+if (is.na(fid_col)) stop("No FID column found. Columns are:\n", paste(names(progeny_raw), collapse = ", "))
+
+# ---- Clean progeny (keep only what we need) ----
+progeny <- progeny_raw %>%
+  transmute(
+    Location    = as.character(Location),
+    Year        = as.integer(trimws(`Year`)),   # header has trailing space
+    UniqueID    = as.character(UniqueID),
+    FID         = as.character(.data[[fid_col]]),
+    HSF         = as.character(Family),
+    Parent_Accn = as.character(Parent_Accn),
+    Yield       = readr::parse_number(as.character(Yield))  # "Dead" -> NA
+  ) %>%
+  filter(!is.na(Location), !is.na(Year)) %>%
+  filter(!(is.na(UniqueID) & is.na(FID) & is.na(HSF))) %>%
+  filter(!is.na(Yield))
+
+# ============================================================
+# 0) Population mean per Location×Year (u = mean_yield_pop)
+# ============================================================
+pop_mean_locyr <- progeny %>%
+  group_by(Location, Year) %>%
+  summarise(u = mean(Yield, na.rm = TRUE), .groups = "drop")
+
+# ============================================================
+# 1) ONE COLUMN layout: ID_Type + ID (UniqueID, FID, HSF)
+# ============================================================
+id_map_long <- progeny %>%
+  distinct(UniqueID, FID, HSF, Parent_Accn) %>%
+  pivot_longer(
+    cols = c(UniqueID, FID, HSF),
+    names_to = "ID_Type",
+    values_to = "ID"
+  ) %>%
+  filter(!is.na(ID) & ID != "") %>%
+  arrange(ID_Type, ID)
+
+write_xlsx(
+  list(ID_Map_Long = id_map_long),
+  file.path(out_dir, "00_IDs_UniqueID_FID_HSF_in_one_column.xlsx")
+)
+
+# ============================================================
+# 2) Location×Year mean yield at each level + BV = (Y/n - u)
+# ============================================================
+
+# --- UniqueID level ---
+y_unique_locyr <- progeny %>%
+  filter(!is.na(UniqueID) & UniqueID != "") %>%
+  group_by(UniqueID, Parent_Accn, HSF, Location, Year) %>%
+  summarise(
+    Y_sum = sum(Yield, na.rm = TRUE),
+    n = n(),
+    mean_yield = Y_sum / n,
+    .groups = "drop"
+  ) %>%
+  left_join(pop_mean_locyr, by = c("Location", "Year")) %>%
+  mutate(BV = mean_yield - u)
+
+# --- FID level ---
+y_fid_locyr <- progeny %>%
+  filter(!is.na(FID) & FID != "") %>%
+  group_by(FID, Location, Year) %>%
+  summarise(
+    Y_sum = sum(Yield, na.rm = TRUE),
+    n = n(),
+    mean_yield = Y_sum / n,
+    .groups = "drop"
+  ) %>%
+  left_join(
+    progeny %>% distinct(FID, Parent_Accn, HSF),
+    by = "FID"
+  ) %>%
+  left_join(pop_mean_locyr, by = c("Location", "Year")) %>%
+  mutate(BV = mean_yield - u)
+
+# --- HSF level ---
+y_hsf_locyr <- progeny %>%
+  filter(!is.na(HSF) & HSF != "") %>%
+  group_by(HSF, Location, Year) %>%
+  summarise(
+    Y_sum = sum(Yield, na.rm = TRUE),
+    n = n(),
+    mean_yield = Y_sum / n,
+    .groups = "drop"
+  ) %>%
+  left_join(pop_mean_locyr, by = c("Location", "Year")) %>%
+  mutate(BV = mean_yield - u)
+
+# ============================================================
+# 3) Long format analysis table (ID in one column)
+#    Includes mean_yield, u, BV, n
+# ============================================================
+
+unique_long <- y_unique_locyr %>%
+  transmute(
+    ID_Type = "UniqueID",
+    ID = UniqueID,
+    Parent_Accn,
+    HSF,
+    Location,
+    Year,
+    mean_yield,
+    u,
+    BV,
+    n
+  )
+
+fid_long <- y_fid_locyr %>%
+  transmute(
+    ID_Type = "FID",
+    ID = FID,
+    Parent_Accn,
+    HSF,
+    Location,
+    Year,
+    mean_yield,
+    u,
+    BV,
+    n
+  )
+
+hsf_long <- y_hsf_locyr %>%
+  transmute(
+    ID_Type = "HSF",
+    ID = HSF,
+    Parent_Accn = NA_character_,
+    HSF = HSF,
+    Location,
+    Year,
+    mean_yield,
+    u,
+    BV,
+    n
+  )
+
+analysis_long <- bind_rows(unique_long, fid_long, hsf_long) %>%
+  arrange(ID_Type, ID, Location, Year)
+
+write_xlsx(
+  list(Analysis_Long_BV = analysis_long),
+  file.path(out_dir, "01_Analysis_Long_UniqueID_FID_HSF_with_BV.xlsx")
+)
+
+# ============================================================
+# 4) Wide format like template:
+#    - mean_yield wide
+#    - BV wide
+#    - (optional) n wide
+#    Each ID_Type separately
+# ============================================================
+
+make_wide_metric <- function(dat, value_col) {
+  dat %>%
+    mutate(colname = paste0(Location, "_", value_col, "_", Year)) %>%
+    select(ID_Type, ID, Parent_Accn, HSF, colname, !!sym(value_col)) %>%
+    pivot_wider(names_from = colname, values_from = !!sym(value_col))
+}
+
+# ---- UniqueID ----
+wide_unique_mean <- make_wide_metric(unique_long, "mean_yield")
+wide_unique_BV   <- make_wide_metric(unique_long, "BV")
+wide_unique_n    <- make_wide_metric(unique_long, "n")
+
+write_xlsx(list(UniqueID_MeanYield_Wide = wide_unique_mean),
+           file.path(out_dir, "02_TemplateWide_UniqueID_MeanYield.xlsx"))
+write_xlsx(list(UniqueID_BV_Wide = wide_unique_BV),
+           file.path(out_dir, "03_TemplateWide_UniqueID_BV.xlsx"))
+write_xlsx(list(UniqueID_n_Wide = wide_unique_n),
+           file.path(out_dir, "04_TemplateWide_UniqueID_n.xlsx"))
+
+# ---- FID ----
+wide_fid_mean <- make_wide_metric(fid_long, "mean_yield")
+wide_fid_BV   <- make_wide_metric(fid_long, "BV")
+wide_fid_n    <- make_wide_metric(fid_long, "n")
+
+write_xlsx(list(FID_MeanYield_Wide = wide_fid_mean),
+           file.path(out_dir, "05_TemplateWide_FID_MeanYield.xlsx"))
+write_xlsx(list(FID_BV_Wide = wide_fid_BV),
+           file.path(out_dir, "06_TemplateWide_FID_BV.xlsx"))
+write_xlsx(list(FID_n_Wide = wide_fid_n),
+           file.path(out_dir, "07_TemplateWide_FID_n.xlsx"))
+
+# ---- HSF ----
+wide_hsf_mean <- make_wide_metric(hsf_long, "mean_yield")
+wide_hsf_BV   <- make_wide_metric(hsf_long, "BV")
+wide_hsf_n    <- make_wide_metric(hsf_long, "n")
+
+write_xlsx(list(HSF_MeanYield_Wide = wide_hsf_mean),
+           file.path(out_dir, "08_TemplateWide_HSF_MeanYield.xlsx"))
+write_xlsx(list(HSF_BV_Wide = wide_hsf_BV),
+           file.path(out_dir, "09_TemplateWide_HSF_BV.xlsx"))
+write_xlsx(list(HSF_n_Wide = wide_hsf_n),
+           file.path(out_dir, "10_TemplateWide_HSF_n.xlsx"))
+
+# ---- Quick preview ----
+print(head(pop_mean_locyr))
+print(head(analysis_long))
+
+
+
+```
+
+
+```{r}
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(writexl)
+library(ggplot2)
+
+# ============================================================
+# BV vs GEBV overlap pipeline (WIDE input files) - TOP 20% focus
+# Inputs (from 3-Output):
+#   1-BVs_MeanYLD.xlsx
+#   2-GEBVs_MeanYLD.xlsx
+# Outputs (to Result/ inside BV_Comp):
+#   overlap tables + ranked shortlists + venn + scatter + overlap map
+#
+# Venn updates in this version:
+# - No external set labels (prevents cropping)
+# - BV / GEBV labels are drawn INSIDE the circles using the plot data range
+#   so they will reliably appear even if the coordinate system changes
+# ============================================================
+
+# ----------------------------
+# 0) Paths
+# ----------------------------
+out_dir    <- "../3-Output"
+result_dir <- "../Result"
+if (!dir.exists(result_dir)) dir.create(result_dir, recursive = TRUE)
+
+pheno_file <- file.path(out_dir, "1-BVs_MeanYLD.xlsx")
+geno_file  <- file.path(out_dir, "2-GEBVs_MeanYLD.xlsx")
+
+if (!file.exists(pheno_file)) stop("Missing: ", pheno_file)
+if (!file.exists(geno_file))  stop("Missing: ", geno_file)
+
+read_first_sheet <- function(path) {
+  sh <- excel_sheets(path)[1]
+  read_xlsx(path, sheet = sh)
+}
+
+# ----------------------------
+# 1) Read
+# ----------------------------
+pheno_raw <- read_first_sheet(pheno_file)
+geno_raw  <- read_first_sheet(geno_file)
+
+# ----------------------------
+# 2) Choose the ID column to compare on
+# ----------------------------
+id_col <- "Family"   # use "UniqueID" for individual-level overlap
+
+if (!(id_col %in% names(pheno_raw))) stop("ID column not found in pheno: ", id_col)
+if (!(id_col %in% names(geno_raw)))  stop("ID column not found in geno: ", id_col)
+
+# ----------------------------
+# 3) Identify environment columns
+# ----------------------------
+meta_cols <- c("UniqueID", "Parent_Accn", "Family", "FID", "HSF", "ID", "ID_Type")
+
+env_cols_pheno <- setdiff(names(pheno_raw), intersect(names(pheno_raw), meta_cols))
+env_cols_geno  <- setdiff(names(geno_raw),  intersect(names(geno_raw),  meta_cols))
+
+pheno <- pheno_raw %>%
+  mutate(across(all_of(env_cols_pheno), ~ suppressWarnings(as.numeric(.x)))) %>%
+  select(any_of(meta_cols), all_of(env_cols_pheno))
+
+geno <- geno_raw %>%
+  mutate(across(all_of(env_cols_geno), ~ suppressWarnings(as.numeric(.x)))) %>%
+  select(any_of(meta_cols), all_of(env_cols_geno))
+
+# ----------------------------
+# 4) Make ONE overall score per ID (mean across environments)
+# ----------------------------
+pheno_score <- pheno %>%
+  transmute(
+    ID = as.character(.data[[id_col]]),
+    BV_overall = rowMeans(across(all_of(env_cols_pheno)), na.rm = TRUE),
+    n_env_BV   = rowSums(!is.na(across(all_of(env_cols_pheno))))
+  ) %>%
+  filter(!is.na(ID), ID != "", !is.na(BV_overall))
+
+geno_score <- geno %>%
+  transmute(
+    ID = as.character(.data[[id_col]]),
+    GEBV_overall = rowMeans(across(all_of(env_cols_geno)), na.rm = TRUE),
+    n_env_GEBV   = rowSums(!is.na(across(all_of(env_cols_geno))))
+  ) %>%
+  filter(!is.na(ID), ID != "", !is.na(GEBV_overall))
+
+merged <- inner_join(pheno_score, geno_score, by = "ID")
+
+# ----------------------------
+# 5) Overlap by top fractions + focus = TOP 20%
+# ----------------------------
+top_set <- function(df, value_col, frac = 0.10) {
+  k <- max(1, floor(nrow(df) * frac))
+  df %>% arrange(desc(.data[[value_col]])) %>% slice_head(n = k)
+}
+
+fractions <- c(0.05, 0.10, 0.20)
+f_focus <- 0.20
+
+overlap_summary <- lapply(fractions, function(f) {
+  p_top <- top_set(merged, "BV_overall", f) %>% pull(ID)
+  g_top <- top_set(merged, "GEBV_overall", f) %>% pull(ID)
+  inter <- intersect(p_top, g_top)
+
+  tibble(
+    top_frac = f,
+    n_total = nrow(merged),
+    k = max(1, floor(nrow(merged) * f)),
+    overlap_n = length(inter),
+    overlap_pct = length(inter) / max(1, floor(nrow(merged) * f))
+  )
+}) %>% bind_rows()
+
+overlap_tables <- lapply(fractions, function(f) {
+  p_top <- top_set(merged, "BV_overall", f) %>%
+    mutate(rank_BV = row_number()) %>%
+    select(ID, BV_overall, rank_BV)
+
+  g_top <- top_set(merged, "GEBV_overall", f) %>%
+    mutate(rank_GEBV = row_number()) %>%
+    select(ID, GEBV_overall, rank_GEBV)
+
+  inner_join(p_top, g_top, by = "ID") %>%
+    mutate(mean_rank = (rank_BV + rank_GEBV) / 2) %>%
+    arrange(mean_rank)
+})
+names(overlap_tables) <- paste0("Overlap_Top", fractions * 100, "pct")
+
+# TOP 20% sets
+p_top_focus <- top_set(merged, "BV_overall", f_focus) %>% pull(ID)
+g_top_focus <- top_set(merged, "GEBV_overall", f_focus) %>% pull(ID)
+overlap_ids_focus <- intersect(p_top_focus, g_top_focus)
+
+# ----------------------------
+# 6) Combined ranking (Mean rank + Z-score sum)
+# ----------------------------
+ranked <- merged %>%
+  mutate(
+    rank_BV   = rank(-BV_overall, ties.method = "average"),
+    rank_GEBV = rank(-GEBV_overall, ties.method = "average"),
+    mean_rank = (rank_BV + rank_GEBV) / 2,
+    z_BV   = as.numeric(scale(BV_overall)),
+    z_GEBV = as.numeric(scale(GEBV_overall)),
+    z_sum  = z_BV + z_GEBV
+  ) %>%
+  arrange(mean_rank)
+
+top50_meanrank <- ranked %>% slice_head(n = 50)
+top50_zsum     <- ranked %>% arrange(desc(z_sum)) %>% slice_head(n = 50)
+
+# Best 15 overlap families for labeling in scatter
+top15_overlap_ids <- ranked %>%
+  filter(ID %in% overlap_ids_focus) %>%
+  slice_head(n = 15) %>%
+  pull(ID)
+
+# ----------------------------
+# 7) Build Family -> UniqueID + Parent_Accn mapping (for tables + labels)
+# ----------------------------
+pheno_map <- pheno_raw %>%
+  transmute(
+    Family = as.character(Family),
+    UniqueID = as.character(UniqueID),
+    Parent_Accn = as.character(Parent_Accn)
+  ) %>%
+  filter(!is.na(Family), Family != "")
+
+parent_by_family <- pheno_map %>%
+  group_by(Family) %>%
+  summarise(
+    Parent_Accns = paste(sort(unique(Parent_Accn[!is.na(Parent_Accn) & Parent_Accn != ""])), collapse = ", "),
+    .groups = "drop"
+  )
+
+merged2 <- merged %>%
+  mutate(is_overlap_top20 = ID %in% overlap_ids_focus) %>%
+  left_join(parent_by_family, by = c("ID" = "Family"))
+
+label_df <- merged2 %>%
+  filter(ID %in% top15_overlap_ids) %>%
+  transmute(
+    ID,
+    BV_overall,
+    GEBV_overall,
+    label = ifelse(!is.na(Parent_Accns) & Parent_Accns != "",
+                   paste0(ID, "\n", Parent_Accns),
+                   ID)
+  )
+
+# ----------------------------
+# 8) Venn (TOP 20%) — TRUE circular venn + smaller balls
+# ----------------------------
+if (!requireNamespace("ggVennDiagram", quietly = TRUE)) install.packages("ggVennDiagram")
+library(ggVennDiagram)
+
+venn_list <- list(
+  BV   = p_top_focus,
+  EBV = g_top_focus
+)
+
+p_venn <- ggVennDiagram(venn_list, label_alpha = 0) +
+  scale_fill_gradient(low = "#F0F0F0", high = "#56B4E9") +
+  ggtitle(paste0("Overlap of high performers (Top ", f_focus * 100, "%)")) +
+
+  # IMPORTANT: keep circles circular
+  coord_fixed() +
+
+  # Make circles look smaller by adding whitespace around them
+  expand_limits(x = c(-0.4, 1.3), y = c(-0.4, 1.3)) +
+
+  theme_void() +
+  theme(
+    plot.title   = element_text(size = 10),
+    legend.title = element_text(size = 6.5),
+    legend.text  = element_text(size = 6.5),
+    text         = element_text(size = 6.5),
+    plot.margin  = margin(t = 8, r = 15, b = 8, l = 20, unit = "pt")
+  )
+
+ggsave(
+  file.path(result_dir, "Venn_Top20pct_BV_vs_GEBV.png"),
+  p_venn,
+  width = 8, height = 6, dpi = 300
+)
+
+
+# ----------------------------
+# 9) Scatter (TOP 20%) + highlight overlap + label best points
+# ----------------------------
+cut_BV   <- quantile(merged$BV_overall, probs = 1 - f_focus, na.rm = TRUE)
+cut_GEBV <- quantile(merged$GEBV_overall, probs = 1 - f_focus, na.rm = TRUE)
+
+use_repel <- requireNamespace("ggrepel", quietly = TRUE)
+if (use_repel) library(ggrepel)
+
+p_scatter <- ggplot(merged2, aes(x = GEBV_overall, y = BV_overall)) +
+  geom_point(alpha = 0.55, size = 1.2) +
+  geom_vline(xintercept = cut_GEBV, linetype = "dashed", linewidth = 0.35) +
+  geom_hline(yintercept = cut_BV,   linetype = "dashed", linewidth = 0.35) +
+  geom_point(data = merged2 %>% filter(is_overlap_top20), size = 1.6) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.55) +
+  labs(
+    title = paste0("BV vs GEBV (Top ", f_focus * 100, "% overlap highlighted)"),
+    subtitle = "Dashed lines = top thresholds. Highlighted = top by BOTH. Labels = best overlap families.",
+    x = "Overall GEBV (mean across environments)",
+    y = "Overall BV (mean across environments)"
+  ) +
+  theme_bw(base_size = 9) +
+  theme(
+    plot.title = element_text(size = 10),
+    plot.subtitle = element_text(size = 8),
+    axis.title = element_text(size = 9),
+    axis.text  = element_text(size = 8)
+  )
+
+if (use_repel) {
+  p_scatter <- p_scatter +
+    ggrepel::geom_text_repel(
+      data = label_df,
+      aes(x = GEBV_overall, y = BV_overall, label = label),
+      size = 2.3,
+      min.segment.length = 0,
+      max.overlaps = Inf,
+      box.padding = 0.2,
+      point.padding = 0.2
+    )
+} else {
+  p_scatter <- p_scatter +
+    geom_text(
+      data = label_df,
+      aes(x = GEBV_overall, y = BV_overall, label = label),
+      size = 2.3,
+      vjust = -0.6
+    )
+}
+
+ggsave(file.path(result_dir, "Scatter_Top20pct_highlight_withLabels.png"),
+       p_scatter, width = 8, height = 6, dpi = 300)
+
+# ----------------------------
+# 10) Overlap table with Family + UniqueID + Parent_Accn (TOP 20%)
+# ----------------------------
+overlap_family_map_top20 <- pheno_map %>%
+  filter(Family %in% overlap_ids_focus) %>%
+  group_by(Family) %>%
+  summarise(
+    UniqueIDs = paste(sort(unique(UniqueID[!is.na(UniqueID) & UniqueID != ""])), collapse = ", "),
+    Parent_Accns = paste(sort(unique(Parent_Accn[!is.na(Parent_Accn) & Parent_Accn != ""])), collapse = ", "),
+    .groups = "drop"
+  ) %>%
+  left_join(ranked %>% select(ID, BV_overall, GEBV_overall, mean_rank, z_sum),
+            by = c("Family" = "ID")) %>%
+  arrange(mean_rank)
+
+# ----------------------------
+# 11) Save outputs (separate Excel files in Result/)
+# ----------------------------
+write_xlsx(list(Merged_Scores = merged),
+           file.path(result_dir, "00_Merged_BV_GEBV_OverallScores.xlsx"))
+
+write_xlsx(list(Overlap_Summary = overlap_summary),
+           file.path(result_dir, "01_Overlap_Summary_Top5_10_20.xlsx"))
+
+write_xlsx(list(Overlap_Top5pct  = overlap_tables[["Overlap_Top5pct"]]),
+           file.path(result_dir, "02_Overlap_Top5pct.xlsx"))
+
+write_xlsx(list(Overlap_Top10pct = overlap_tables[["Overlap_Top10pct"]]),
+           file.path(result_dir, "03_Overlap_Top10pct.xlsx"))
+
+write_xlsx(list(Overlap_Top20pct = overlap_tables[["Overlap_Top20pct"]]),
+           file.path(result_dir, "04_Overlap_Top20pct.xlsx"))
+
+write_xlsx(list(Top50_ByMeanRank = top50_meanrank),
+           file.path(result_dir, "05_Shortlist_Top50_ByMeanRank.xlsx"))
+
+write_xlsx(list(Top50_ByZsum = top50_zsum),
+           file.path(result_dir, "06_Shortlist_Top50_ByZsum.xlsx"))
+
+write_xlsx(list(Overlap_Top20pct_Family_UniqueID_ParentAccn = overlap_family_map_top20),
+           file.path(result_dir, "07_Overlap_Top20pct_Family_UniqueID_ParentAccn.xlsx"))
+
+cat("\nDone. Saved everything to:\n", normalizePath(result_dir), "\n")
+print(overlap_summary)
+print(head(overlap_family_map_top20))
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
